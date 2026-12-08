@@ -22,7 +22,7 @@ app.use(express.json());
 
 // Health check endpoint
 app.get('/health', (req, res) => {
-  res.status(200).json({ status: 'ok', timestamp: new Date().toISOString(), cache: cacheStats() });
+  res.status(200).json({ status: 'ok', timestamp: new Date().toISOString(), cache: cacheStats(), rssMb: Math.round(process.memoryUsage().rss / 1048576) });
 });
 
 // Live games change every few seconds; serve them before the response cache.

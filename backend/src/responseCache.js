@@ -7,17 +7,20 @@ const prisma = require('./db');
 // The data only changes when the ingest runs (a few times a week), so responses are cached
 // until the ingest bumps app_meta.data_version, which is polled every DATA_VERSION_POLL_MS.
 // Concurrent misses for the same URL share one database query, and responses are stored
-// pre-gzipped so cache hits skip both the query and compression.
+// pre-compressed so cache hits skip both the query and compression. Each entry is gzipped at once;
+// a maximum-quality Brotli copy (about a third smaller than gzip for the large stat tables, which
+// cuts network egress) is built in the background and served once ready.
 
 const MAX_BYTES = Number(process.env.RESPONSE_CACHE_MAX_BYTES) || 64 * 1024 * 1024;
 const VERSION_POLL_MS = Number(process.env.DATA_VERSION_POLL_MS) || 60 * 1000;
 const GZIP_MIN_BYTES = 1024;
+const BROTLI_OPTIONS = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: zlib.constants.BROTLI_MAX_QUALITY } };
 
 // Browsers revalidate (cheap 304 via ETag) after 5 minutes; shared caches such as a CDN keep
 // responses for a day and are purged by the ingest workflow when new data lands.
 const CACHE_CONTROL = 'public, max-age=300, s-maxage=86400, stale-while-revalidate=86400';
 
-const entries = new Map(); // url -> { body, gzipped, etag, bytes }; Map order doubles as LRU order
+const entries = new Map(); // url -> { body, gzipped, brotli, etag, bytes }; Map order doubles as LRU order
 const inflight = new Map(); // url -> Promise<entry | null>
 let totalBytes = 0;
 let dataVersion = null;
@@ -31,9 +34,23 @@ function getEntry(key) {
 }
 
 function buildEntry(body) {
-  const gzipped = body.length >= GZIP_MIN_BYTES ? zlib.gzipSync(body) : null;
+  const gzipped = body.length >= GZIP_MIN_BYTES ? zlib.gzipSync(body, { level: 9 }) : null;
   const hash = crypto.createHash('sha1').update(body).digest('base64url').slice(0, 27);
-  return { body, gzipped, etag: `W/"${hash}"`, bytes: body.length + (gzipped ? gzipped.length : 0) };
+  return { body, gzipped, brotli: null, etag: `W/"${hash}"`, bytes: body.length + (gzipped ? gzipped.length : 0) };
+}
+
+// Brotli at maximum quality takes about a second for the largest responses, so it runs on the
+// thread pool after the entry is stored rather than delaying the first response.
+function addBrotli(key, entry) {
+  if (!entry.gzipped) return;
+  zlib.brotliCompress(entry.body, { ...BROTLI_OPTIONS, params: { ...BROTLI_OPTIONS.params, [zlib.constants.BROTLI_PARAM_SIZE_HINT]: entry.body.length } }, (err, brotli) => {
+    if (err || brotli.length >= entry.gzipped.length) return;
+    entry.brotli = brotli;
+    if (entries.get(key) === entry) {
+      entry.bytes += brotli.length;
+      totalBytes += brotli.length;
+    }
+  });
 }
 
 function storeEntry(key, entry) {
@@ -63,6 +80,12 @@ function sendEntry(req, res, entry, status) {
   res.set('X-Cache', status);
   res.vary('Accept-Encoding');
   res.type('json');
+  // Browsers list gzip before br at equal weight, so prefer br explicitly whenever it is accepted.
+  if (entry.brotli && req.acceptsEncodings('br', 'identity') === 'br') {
+    res.set('Content-Encoding', 'br');
+    res.set('ETag', `${entry.etag.slice(0, -1)}-br"`);
+    return res.send(entry.brotli);
+  }
   if (entry.gzipped && req.acceptsEncodings('gzip', 'identity') === 'gzip') {
     // Setting Content-Encoding makes the compression middleware pass the buffer through untouched.
     res.set('Content-Encoding', 'gzip');
@@ -103,7 +126,10 @@ function responseCache(req, res, next) {
     }
     const entry = buildEntry(JSON.stringify(payload));
     // Don't store a response computed from data that was replaced while the query ran.
-    if (versionAtStart === dataVersion) storeEntry(key, entry);
+    if (versionAtStart === dataVersion) {
+      storeEntry(key, entry);
+      if (entries.get(key) === entry) addBrotli(key, entry);
+    }
     settle(entry);
     return sendEntry(req, res, entry, 'MISS');
   };
